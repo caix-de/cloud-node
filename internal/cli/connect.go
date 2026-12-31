@@ -46,12 +46,13 @@ func prepareConnection(serviceName string) (cloudapi.AccessServer, tunnel.Keyrin
 		log.Fatalf("Failed to get API key: %v", err)
 	}
 
-	keyring, err := cloudapi.ClientCertificate(url, apiKey, serviceName)
+	urlShown := false
+	keyring, err := obtainCertificate(url, serviceName, apiKey, &urlShown)
 	if err != nil {
 		log.Fatalf("Failed to get client certificate: %v", err)
 	}
 
-	waitForAuthorization(url, serviceName, apiKey)
+	waitForAuthorization(url, serviceName, apiKey, &urlShown)
 
 	server, err := cloudapi.RequestAccessServer(url, serviceName, apiKey)
 	if err != nil {
@@ -61,6 +62,25 @@ func prepareConnection(serviceName string) (cloudapi.AccessServer, tunnel.Keyrin
 
 	log.Printf("SSH connection details: %s:%s", server.IPv4, server.IPv4Port)
 	return server, keyring
+}
+
+// obtainCertificate polls until the certificate is issued. If the server asks
+// for confirmation, the confirmation page is shown and opened in the browser.
+func obtainCertificate(url, serviceName, apiKey string, urlShown *bool) (tunnel.Keyring, error) {
+	for {
+		keyring, err := cloudapi.ClientCertificate(url, apiKey, serviceName)
+		if err == nil {
+			return keyring, nil
+		}
+		if !errors.Is(err, cloudapi.ErrAuthRequired) {
+			return tunnel.Keyring{}, err
+		}
+		var authErr *cloudapi.AuthRequiredError
+		if errors.As(err, &authErr) {
+			showAuthURL(authErr.URL, urlShown)
+		}
+		time.Sleep(2 * time.Second)
+	}
 }
 
 // obtainAPIKey renews the stored API key and saves it if it changed.
@@ -84,8 +104,7 @@ func obtainAPIKey(url, serviceName string) (string, error) {
 
 // waitForAuthorization polls until the connection is allowed. If the user has
 // to confirm it, the confirmation page is opened in the browser.
-func waitForAuthorization(url, serviceName, apiKey string) {
-	urlShown := false
+func waitForAuthorization(url, serviceName, apiKey string, urlShown *bool) {
 	for {
 		authURL, err := cloudapi.RequestSSH(url, serviceName, apiKey)
 		if err == nil {
@@ -96,12 +115,22 @@ func waitForAuthorization(url, serviceName, apiKey string) {
 			os.Exit(1)
 		}
 
-		if !urlShown {
-			fmt.Fprintf(os.Stderr, "\n\nPlease confirm E-Mail validating:\n\n\t%s\n\n", authURL)
-			go openBrowser(authURL)
-			urlShown = true
-		}
+		showAuthURL(authURL, urlShown)
 		time.Sleep(2 * time.Second)
 	}
 	log.Printf("Successfully. Ready to connect SSH")
+}
+
+// showAuthURL prints the confirmation URL once and tries to open it.
+func showAuthURL(authURL string, shown *bool) {
+	if *shown || authURL == "" {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "\n\nPlease confirm E-Mail validating:\n\n\t%s\n\n", authURL)
+	go func() {
+		if err := openBrowser(authURL); err != nil {
+			log.Printf("Failed to open browser: %v", err)
+		}
+	}()
+	*shown = true
 }

@@ -17,6 +17,20 @@ import (
 // ErrAuthRequired means the user still has to confirm the connection.
 var ErrAuthRequired = errors.New("authentication needed")
 
+// AuthRequiredError carries the URL the user has to open to confirm a
+// connection. It matches ErrAuthRequired with errors.Is.
+type AuthRequiredError struct {
+	URL string
+}
+
+func (e *AuthRequiredError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrAuthRequired, e.URL)
+}
+
+func (e *AuthRequiredError) Unwrap() error {
+	return ErrAuthRequired
+}
+
 type serviceRequest struct {
 	Service string `json:"service"`
 	APIKey  string `json:"apikey"`
@@ -56,15 +70,16 @@ func RequestAPIKey(baseURL, service, currentKey string) (string, error) {
 	return apiKey, nil
 }
 
-// ClientCertificate requests the certificate for connecting to a service.
+// ClientCertificate requests the certificate for connecting to a service. If
+// the user has to confirm the connection first, it returns an
+// AuthRequiredError with the confirmation URL.
 func ClientCertificate(baseURL, apiKey, service string) (tunnel.Keyring, error) {
 	log.Printf("Requesting certificate from %s...", baseURL)
 
-	body := []byte(`{
-		"apikey": "` + apiKey + `",
-		"service": "` + service + `",
-		"version": "` + version.Get() + `"
-	}`)
+	body, err := marshalServiceRequest(service, apiKey)
+	if err != nil {
+		return tunnel.Keyring{}, err
+	}
 
 	for attempt := 1; attempt <= 5; attempt++ {
 		resp, err := post(baseURL+"/api/cloud-node/register-client", body)
@@ -79,7 +94,16 @@ func ClientCertificate(baseURL, apiKey, service string) (tunnel.Keyring, error) 
 		if _, ok := data["key"]; ok {
 			return keyringFrom(data)
 		}
-		time.Sleep(5 * time.Second)
+		if raw, ok := data["auth_service_url"]; ok && string(raw) != "null" {
+			var authURL string
+			if err := json.Unmarshal(raw, &authURL); err != nil {
+				return tunnel.Keyring{}, fmt.Errorf("invalid server response: %w", err)
+			}
+			return tunnel.Keyring{}, &AuthRequiredError{URL: authURL}
+		}
+		if attempt < 5 {
+			time.Sleep(5 * time.Second)
+		}
 	}
 	return tunnel.Keyring{}, errors.New("no certificate after several attempts")
 }
